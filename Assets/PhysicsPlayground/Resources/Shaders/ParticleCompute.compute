@@ -1,0 +1,265 @@
+// GPU 粒子模拟：发射、受力（重力/风/湍流/鼠标吸引/涡旋/绳索尾流）、地面碰撞。
+// 与 C# 端 GPUParticles.cs 中的 Particle 结构逐字段对应（56 字节）。
+
+#pragma kernel Emit
+#pragma kernel Simulate
+#pragma kernel RopeDrag
+
+struct Particle
+{
+    float3 pos;
+    float3 vel;
+    float life;
+    float maxLife;
+    float size;
+    float seed;
+    float3 color;
+    float pad;
+};
+
+RWStructuredBuffer<Particle> _Particles;
+
+// 发射参数
+float3 _EmitterPos;
+float3 _EmitterDir;
+float _Cone;
+float _SpeedMin;
+float _SpeedMax;
+float _LifeMin;
+float _LifeMax;
+float _SizeMin;
+float _SizeMax;
+float3 _EmitColorA;
+float3 _EmitColorB;
+uint _EmitStart;
+uint _EmitCount;
+uint _Capacity;
+uint _FrameSeed;
+
+// 模拟参数
+float _Dt;
+float3 _Gravity;
+float3 _Wind;
+float _Drag;
+float _Turbulence;
+float _NoiseScale;
+float _NoiseSpeed;
+float _Time;
+
+// 鼠标力场
+float3 _MousePos;
+float _AttractStrength;
+float _AttractRadius;
+float3 _VortexCenter;
+float _VortexStrength;
+float _VortexRadius;
+
+// 地面
+float _GroundY;
+float _Bounce;
+float _GroundFriction;
+float _KillBelow;
+
+// 绳索耦合：每节的位置与速度
+StructuredBuffer<float4> _RopePos;
+StructuredBuffer<float4> _RopeVel;
+uint _RopeCount;
+float _RopeRadius;
+float _RopePush;
+
+// 每个绳索节点附近的粒子平均流速（写回 CPU，驱动绳索）
+RWStructuredBuffer<float4> _RopeFlow;
+
+float Hash11(float p)
+{
+    p = frac(p * 0.1031);
+    p *= p + 33.33;
+    p *= p + p;
+    return frac(p);
+}
+
+float Hash31(float3 p)
+{
+    p = frac(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return frac((p.x + p.y) * p.z);
+}
+
+float ValueNoise(float3 p)
+{
+    float3 i = floor(p);
+    float3 f = frac(p);
+    f = f * f * (3.0 - 2.0 * f);
+
+    float n000 = Hash31(i + float3(0, 0, 0));
+    float n100 = Hash31(i + float3(1, 0, 0));
+    float n010 = Hash31(i + float3(0, 1, 0));
+    float n110 = Hash31(i + float3(1, 1, 0));
+    float n001 = Hash31(i + float3(0, 0, 1));
+    float n101 = Hash31(i + float3(1, 0, 1));
+    float n011 = Hash31(i + float3(0, 1, 1));
+    float n111 = Hash31(i + float3(1, 1, 1));
+
+    float nx00 = lerp(n000, n100, f.x);
+    float nx10 = lerp(n010, n110, f.x);
+    float nx01 = lerp(n001, n101, f.x);
+    float nx11 = lerp(n011, n111, f.x);
+    float nxy0 = lerp(nx00, nx10, f.y);
+    float nxy1 = lerp(nx01, nx11, f.y);
+    return lerp(nxy0, nxy1, f.z);
+}
+
+float3 CurlNoise(float3 p)
+{
+    float e = 0.15;
+    float n1 = ValueNoise(p + float3(0, e, 0));
+    float n2 = ValueNoise(p - float3(0, e, 0));
+    float n3 = ValueNoise(p + float3(0, 0, e));
+    float n4 = ValueNoise(p - float3(0, 0, e));
+    float n5 = ValueNoise(p + float3(e, 0, 0));
+    float n6 = ValueNoise(p - float3(e, 0, 0));
+
+    float3 grad = float3(n1 - n2, n3 - n4, n5 - n6) / (2.0 * e);
+    // 取旋度近似：与位置做叉积，得到环绕型湍流
+    return cross(grad, normalize(p - _VortexCenter + float3(1e-4, 1e-4, 1e-4))) * _Turbulence;
+}
+
+[numthreads(64, 1, 1)]
+void Emit(uint3 id : SV_DispatchThreadID)
+{
+    uint idx = id.x;
+    if (idx >= _EmitCount) return;
+    uint slot = (_EmitStart + idx) % _Capacity;
+
+    float s1 = Hash11(float(idx) * 1.13 + float(_FrameSeed) * 0.37);
+    float s2 = Hash11(float(idx) * 2.71 + float(_FrameSeed) * 0.73);
+    float s3 = Hash11(float(idx) * 4.19 + float(_FrameSeed) * 1.11);
+    float s4 = Hash11(float(idx) * 7.33 + float(_FrameSeed) * 1.97);
+
+    float3 dir = normalize(_EmitterDir);
+    // 在锥体内随机方向
+    float3 up = abs(dir.y) > 0.95 ? float3(1, 0, 0) : float3(0, 1, 0);
+    float3 right = normalize(cross(up, dir));
+    float3 realUp = cross(dir, right);
+    float cosCone = cos(radians(_Cone));
+    float cosTheta = lerp(cosCone, 1.0, s1);
+    float sinTheta = sqrt(max(0.0, 1.0 - cosTheta * cosTheta));
+    float phi = s2 * 6.2831853;
+    float3 spawnDir = normalize(dir * cosTheta + (right * cos(phi) + realUp * sin(phi)) * sinTheta);
+
+    Particle p;
+    p.pos = _EmitterPos + spawnDir * 0.02;
+    p.vel = spawnDir * lerp(_SpeedMin, _SpeedMax, s3);
+    p.maxLife = lerp(_LifeMin, _LifeMax, s4);
+    p.life = p.maxLife;
+    p.size = lerp(_SizeMin, _SizeMax, s2);
+    p.seed = s4;
+    p.color = lerp(_EmitColorA, _EmitColorB, s1);
+    p.pad = 0;
+    _Particles[slot] = p;
+}
+
+[numthreads(64, 1, 1)]
+void Simulate(uint3 id : SV_DispatchThreadID)
+{
+    uint idx = id.x;
+    if (idx >= _Capacity) return;
+
+    Particle p = _Particles[idx];
+    if (p.life <= 0.0) return;
+
+    float3 acc = _Gravity;
+
+    // 风与湍流
+    float3 noisePos = p.pos * _NoiseScale + float3(_Time * _NoiseSpeed, _Time * _NoiseSpeed * 0.7, -_Time * _NoiseSpeed * 0.5);
+    acc += CurlNoise(noisePos) * _Turbulence + _Wind;
+
+    // 鼠标吸引 / 排斥
+    float3 toMouse = _MousePos - p.pos;
+    float distMouse = length(toMouse);
+    if (distMouse < _AttractRadius && distMouse > 0.001)
+    {
+        float falloff = 1.0 - distMouse / _AttractRadius;
+        acc += normalize(toMouse) * _AttractStrength * falloff * falloff;
+    }
+
+    // 涡旋
+    float3 toVortex = p.pos - _VortexCenter;
+    float distVortex = length(toVortex);
+    if (distVortex < _VortexRadius && distVortex > 0.001)
+    {
+        float3 axis = float3(0, 1, 0);
+        float3 tangent = cross(axis, normalize(toVortex));
+        float falloff = 1.0 - distVortex / _VortexRadius;
+        acc += tangent * _VortexStrength * falloff;
+        acc.y += _VortexStrength * 0.12 * falloff;
+    }
+
+    // 绳索尾流：绳子扫过时带动粒子
+    if (_RopeCount > 0)
+    {
+        for (uint r = 0; r < _RopeCount; r += 2)
+        {
+            float3 rp = _RopePos[r].xyz;
+            float3 rv = _RopeVel[r].xyz;
+            float3 d = p.pos - rp;
+            float dist = length(d);
+            if (dist < _RopeRadius && dist > 0.001)
+            {
+                float falloff = 1.0 - dist / _RopeRadius;
+                acc += (rv - p.vel) * _RopePush * falloff * falloff;
+            }
+        }
+    }
+
+    // 阻尼
+    acc -= p.vel * _Drag;
+
+    p.vel += acc * _Dt;
+    p.pos += p.vel * _Dt;
+    p.life -= _Dt;
+
+    // 地面碰撞
+    if (p.pos.y < _GroundY)
+    {
+        p.pos.y = _GroundY;
+        if (p.vel.y < 0.0) p.vel.y = -p.vel.y * _Bounce;
+        p.vel.x *= (1.0 - _GroundFriction);
+        p.vel.z *= (1.0 - _GroundFriction);
+        p.life -= _Dt * 0.6;
+    }
+
+    if (p.pos.y < _KillBelow) p.life = 0.0;
+
+    _Particles[idx] = p;
+}
+
+// 每个绳索节点求附近粒子的平均速度，供 CPU 回读后反推绳索
+[numthreads(64, 1, 1)]
+void RopeDrag(uint3 id : SV_DispatchThreadID)
+{
+    uint idx = id.x;
+    if (idx >= _RopeCount) return;
+
+    float3 rp = _RopePos[idx].xyz;
+    float3 sum = float3(0, 0, 0);
+    float count = 0.0;
+    float radius = _RopeRadius * 1.35;
+
+    // 采样部分粒子即可获得稳定的平均流场
+    uint stride = max(1u, _Capacity / 4096u);
+    for (uint i = 0; i < _Capacity; i += stride)
+    {
+        Particle p = _Particles[i];
+        if (p.life <= 0.0) continue;
+        float3 d = p.pos - rp;
+        if (dot(d, d) < radius * radius)
+        {
+            sum += p.vel;
+            count += 1.0;
+        }
+    }
+
+    float3 avg = count > 0.5 ? sum / count : float3(0, 0, 0);
+    _RopeFlow[idx] = float4(avg, count);
+}
